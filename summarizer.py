@@ -534,11 +534,13 @@ def _report_tool_definition() -> dict[str, Any]:
             "properties": {
                 "executive_summary": {
                     "type": "array",
+                    "minItems": 2,
                     "items": {"type": "string"},
                     "description": "3-4 short executive summary bullets",
                 },
                 "models_research": {
                     "type": "array",
+                    "minItems": 1,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -552,6 +554,7 @@ def _report_tool_definition() -> dict[str, Any]:
                 },
                 "products_tools": {
                     "type": "array",
+                    "minItems": 1,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -565,6 +568,7 @@ def _report_tool_definition() -> dict[str, Any]:
                 },
                 "business_market": {
                     "type": "array",
+                    "minItems": 1,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -587,6 +591,7 @@ def _report_tool_definition() -> dict[str, Any]:
                 },
                 "conclusions": {
                     "type": "array",
+                    "minItems": 2,
                     "items": {"type": "string"},
                     "description": "2-3 actionable conclusion bullets for a PM",
                 },
@@ -1087,12 +1092,32 @@ def _chunk_items(items: list[PromptItem], parts: int) -> list[list[PromptItem]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
-def _create_report_message(client: Anthropic, model: str, items: list[PromptItem], scraped_total: int) -> Any:
+def _validation_recovery_note(invalid_sections: list[str]) -> str:
+    return (
+        "\n\nVALIDATION RECOVERY:\n"
+        "A previous attempt returned missing or incomplete sections: "
+        f"{', '.join(invalid_sections)}.\n"
+        "Call submit_weekly_report again with a COMPLETE report containing every section "
+        "(not only the missing ones), using the same structure, rules, limits, and language. "
+        "Each listed section must contain meaningful non-empty content based on the SOURCE MATERIAL."
+    )
+
+
+def _create_report_message(
+    client: Anthropic,
+    model: str,
+    items: list[PromptItem],
+    scraped_total: int,
+    recovery_note: str | None = None,
+) -> Any:
+    content = _build_user_prompt(items, scraped_total)
+    if recovery_note:
+        content += recovery_note
     return client.messages.create(
         model=model,
         max_tokens=8192,
         system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": _build_user_prompt(items, scraped_total)}],
+        messages=[{"role": "user", "content": content}],
         tools=[_report_tool_definition()],
         tool_choice={"type": "tool", "name": REPORT_TOOL_NAME},
     )
@@ -1283,6 +1308,71 @@ def _raise_refusal(
     )
 
 
+def _report_with_validation_recovery(
+    client: Anthropic,
+    model: str,
+    prompt_items: list[PromptItem],
+    scrape: ScrapeResult,
+    message: Any,
+    stop_reason: str | None,
+) -> ReportContent:
+    """Validate a normal tool result; on incomplete sections, regenerate exactly once."""
+    try:
+        return _message_to_report(message, scrape, stop_reason)
+    except ReportGenerationError as exc:
+        if not exc.invalid_sections:
+            raise
+        initial_invalid = list(exc.invalid_sections)
+
+    log.warning("Initial report validation failed; invalid sections: %s", initial_invalid)
+    log.info("Validation recovery attempted")
+    try:
+        recovery_message = _create_report_message(
+            client,
+            model,
+            prompt_items,
+            len(scrape.items),
+            recovery_note=_validation_recovery_note(initial_invalid),
+        )
+    except Exception as exc:
+        log.error("Validation recovery failed: API error")
+        raise ReportGenerationError(
+            f"Report validation failed (initial invalid: {', '.join(initial_invalid)}); "
+            f"validation recovery API call failed (model={model}): {exc}",
+            stop_reason=stop_reason,
+            invalid_sections=initial_invalid,
+            scraped_items=len(scrape.items),
+            sources_succeeded=scrape.sources_succeeded,
+            sources_failed=scrape.sources_failed,
+        ) from exc
+
+    recovery_stop = getattr(recovery_message, "stop_reason", None)
+    log.info("Validation recovery stop_reason: %s", recovery_stop)
+    if recovery_stop == "refusal":
+        log.error("Validation recovery failed: Claude refused")
+        raise ReportGenerationError(
+            f"Report validation failed (initial invalid: {', '.join(initial_invalid)}); "
+            "Claude refused the validation recovery attempt",
+            stop_reason=recovery_stop,
+            stop_details=_format_stop_details(recovery_message),
+            invalid_sections=initial_invalid,
+            scraped_items=len(scrape.items),
+            sources_succeeded=scrape.sources_succeeded,
+            sources_failed=scrape.sources_failed,
+        )
+
+    try:
+        report = _message_to_report(recovery_message, scrape, recovery_stop)
+    except ReportGenerationError as exc:
+        log.error("Validation recovery failed")
+        exc.args = (
+            f"{exc} (after validation recovery; initial invalid: {', '.join(initial_invalid)})",
+        )
+        raise
+    log.info("Validation recovery succeeded")
+    return report
+
+
 def summarize(scrape: ScrapeResult) -> ReportContent:
     if not config.ANTHROPIC_API_KEY:
         raise ValueError("ANTHROPIC_API_KEY is not set")
@@ -1324,7 +1414,9 @@ def summarize(scrape: ScrapeResult) -> ReportContent:
         log.info("Claude stop_details: %s", diagnostics.stop_details)
 
     if stop_reason != "refusal":
-        return _message_to_report(message, scrape, stop_reason)
+        return _report_with_validation_recovery(
+            client, model, prompt_items, scrape, message, stop_reason
+        )
 
     # --- Refusal isolation (exactly one phase) + one recovery attempt ---
     diagnostics.isolation_attempted = True

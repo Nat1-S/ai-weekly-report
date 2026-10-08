@@ -384,6 +384,146 @@ class TestRefusalIsolation(unittest.TestCase):
         self.assertIn("insufficient", str(ctx.exception).lower())
 
 
+class TestValidationRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        self.scrape = _sample_scrape(4)
+
+    def _run(self, anthropic_cls: MagicMock, responses: list[MagicMock]) -> MagicMock:
+        client = anthropic_cls.return_value
+        client.messages.create.side_effect = responses
+        return client
+
+    def _prompt(self, client: MagicMock, call_index: int) -> str:
+        return client.messages.create.call_args_list[call_index].kwargs["messages"][0]["content"]
+
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_valid_first_generation_no_recovery(self, anthropic_cls: MagicMock) -> None:
+        client = self._run(
+            anthropic_cls,
+            [_tool_message("tool_use", REPORT_TOOL_NAME, _complete_tool_input())],
+        )
+
+        report = summarize(self.scrape)
+
+        self.assertEqual(client.messages.create.call_count, 1)
+        self.assertNotIn("VALIDATION RECOVERY", self._prompt(client, 0))
+        self.assertEqual(len(report.models_research), 1)
+
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_empty_models_research_recovers_once(self, anthropic_cls: MagicMock) -> None:
+        bad = _complete_tool_input()
+        bad["models_research"] = []
+        client = self._run(
+            anthropic_cls,
+            [
+                _tool_message("tool_use", REPORT_TOOL_NAME, bad),
+                _tool_message("tool_use", REPORT_TOOL_NAME, _complete_tool_input()),
+            ],
+        )
+
+        report = summarize(self.scrape)
+
+        self.assertEqual(client.messages.create.call_count, 2)
+        recovery_prompt = self._prompt(client, 1)
+        self.assertIn("VALIDATION RECOVERY", recovery_prompt)
+        self.assertIn("models_research", recovery_prompt)
+        self.assertEqual(
+            client.messages.create.call_args_list[1].kwargs["tool_choice"],
+            {"type": "tool", "name": REPORT_TOOL_NAME},
+        )
+        self.assertEqual(len(report.models_research), 1)
+
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_multiple_invalid_sections_listed_and_full_report_regenerated(
+        self, anthropic_cls: MagicMock
+    ) -> None:
+        bad = _complete_tool_input()
+        bad["models_research"] = []
+        bad["technical_corner"] = {"title": "", "explanation": ""}
+        bad["conclusions"] = ["-"]
+        client = self._run(
+            anthropic_cls,
+            [
+                _tool_message("tool_use", REPORT_TOOL_NAME, bad),
+                _tool_message("tool_use", REPORT_TOOL_NAME, _complete_tool_input()),
+            ],
+        )
+
+        report = summarize(self.scrape)
+
+        recovery_prompt = self._prompt(client, 1)
+        for section in ("models_research", "technical_corner", "conclusions"):
+            self.assertIn(section, recovery_prompt)
+        self.assertIn("COMPLETE report", recovery_prompt)
+        # Recovery prompt = original prompt + appended note (same source material/rules).
+        self.assertTrue(recovery_prompt.startswith(self._prompt(client, 0)))
+        self.assertEqual(validate_report(report), [])
+
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_recovery_also_invalid_raises_after_single_attempt(
+        self, anthropic_cls: MagicMock
+    ) -> None:
+        bad = _complete_tool_input()
+        bad["models_research"] = []
+        client = anthropic_cls.return_value
+        client.messages.create.return_value = _tool_message("tool_use", REPORT_TOOL_NAME, bad)
+
+        with self.assertRaises(ReportGenerationError) as ctx:
+            summarize(self.scrape)
+
+        self.assertEqual(client.messages.create.call_count, 2)
+        self.assertIn("models_research", ctx.exception.invalid_sections)
+        self.assertIn("after validation recovery", str(ctx.exception))
+
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_incomplete_tool_use_does_not_trigger_refusal_isolation(
+        self, anthropic_cls: MagicMock
+    ) -> None:
+        bad = _complete_tool_input()
+        bad["models_research"] = []
+        client = anthropic_cls.return_value
+        client.messages.create.return_value = _tool_message("tool_use", REPORT_TOOL_NAME, bad)
+
+        with self.assertRaises(ReportGenerationError) as ctx:
+            summarize(self.scrape)
+
+        tool_names = [
+            call.kwargs["tool_choice"]["name"]
+            for call in client.messages.create.call_args_list
+        ]
+        self.assertNotIn(SCREEN_TOOL_NAME, tool_names)
+        self.assertFalse(ctx.exception.isolation_attempted)
+
+
+class TestReportToolSchema(unittest.TestCase):
+    def test_min_items_match_validator(self) -> None:
+        from summarizer import _report_tool_definition
+
+        props = _report_tool_definition()["input_schema"]["properties"]
+        self.assertEqual(props["executive_summary"]["minItems"], 2)
+        self.assertEqual(props["models_research"]["minItems"], 1)
+        self.assertEqual(props["products_tools"]["minItems"], 1)
+        self.assertEqual(props["business_market"]["minItems"], 1)
+        self.assertEqual(props["conclusions"]["minItems"], 2)
+        self.assertNotIn("minItems", props["sources"])
+
+    def test_schema_minimums_are_exactly_what_validator_rejects(self) -> None:
+        base = _valid_report()
+        self.assertEqual(validate_report(base), [])
+        self.assertIn(
+            "executive_summary", validate_report(_valid_report(executive_summary=["one"]))
+        )
+        self.assertIn("models_research", validate_report(_valid_report(models_research=[])))
+        self.assertIn("products_tools", validate_report(_valid_report(products_tools=[])))
+        self.assertIn("business_market", validate_report(_valid_report(business_market=[])))
+        self.assertIn("conclusions", validate_report(_valid_report(pm_takeaways=["one"])))
+
+
 class TestMainFailureRouting(unittest.TestCase):
     @patch("main.send_email")
     @patch("main.send_error_email")
@@ -440,6 +580,63 @@ class TestMainFailureRouting(unittest.TestCase):
         self.assertEqual(kwargs["problematic_items"], ["ITEM_037"])
         self.assertEqual(kwargs["isolation_attempted"], True)
         self.assertEqual(kwargs["recovery_succeeded"], False)
+
+
+class TestProductionSafetyEndToEnd(unittest.TestCase):
+    @patch("main.send_email")
+    @patch("main.send_error_email")
+    @patch("main.scrape_all")
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_invalid_report_after_recovery_never_reaches_production(
+        self,
+        anthropic_cls: MagicMock,
+        scrape_all: MagicMock,
+        send_error_email: MagicMock,
+        send_email: MagicMock,
+    ) -> None:
+        bad = _complete_tool_input()
+        bad["models_research"] = []
+        anthropic_cls.return_value.messages.create.return_value = _tool_message(
+            "tool_use", REPORT_TOOL_NAME, bad
+        )
+        scrape_all.return_value = _sample_scrape(4)
+
+        from main import main
+
+        self.assertEqual(main(), 1)
+        send_email.assert_not_called()
+        send_error_email.assert_called_once()
+        self.assertIn(
+            "models_research", send_error_email.call_args.kwargs["invalid_sections"]
+        )
+
+    @patch("main.send_email")
+    @patch("main.send_error_email")
+    @patch("main.scrape_all")
+    @patch("summarizer.config.ANTHROPIC_API_KEY", "test-key")
+    @patch("summarizer.Anthropic")
+    def test_recovered_report_reaches_production(
+        self,
+        anthropic_cls: MagicMock,
+        scrape_all: MagicMock,
+        send_error_email: MagicMock,
+        send_email: MagicMock,
+    ) -> None:
+        bad = _complete_tool_input()
+        bad["models_research"] = []
+        anthropic_cls.return_value.messages.create.side_effect = [
+            _tool_message("tool_use", REPORT_TOOL_NAME, bad),
+            _tool_message("tool_use", REPORT_TOOL_NAME, _complete_tool_input()),
+        ]
+        scrape_all.return_value = _sample_scrape(4)
+
+        from main import main
+
+        self.assertEqual(main(), 0)
+        send_email.assert_called_once()
+        send_error_email.assert_not_called()
+        self.assertEqual(validate_report(send_email.call_args.args[0]), [])
 
 
 class TestErrorEmailSubject(unittest.TestCase):
