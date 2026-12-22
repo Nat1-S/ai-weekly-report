@@ -48,9 +48,10 @@ def _report(**overrides) -> ReportContent:
 class SmtpTestCase(unittest.TestCase):
     def setUp(self) -> None:
         sender._DELIVERED_MESSAGE_IDS.clear()
+        sender._SMTP_UNAVAILABLE_REASON = None
         self.patches = [
             patch.object(sender.config, "GMAIL_USER", "sender@example.com"),
-            patch.object(sender.config, "GMAIL_APP_PASSWORD", "app-pass"),
+            patch.object(sender.config, "GMAIL_APP_PASSWORD", "abcdefghijklmnop"),
             patch.object(sender.config, "ADMIN_EMAIL", "admin@example.com"),
             patch.object(sender.config, "EMAIL_RECIPIENT", "a@example.com,b@example.com"),
             patch.object(sender.config, "SMTP_MAX_ATTEMPTS", 3),
@@ -86,7 +87,7 @@ class TestSmtpReliability(SmtpTestCase):
 
     def test_disconnect_during_login_is_retried(self) -> None:
         flaky = _server()
-        flaky.login.side_effect = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+        flaky.auth.side_effect = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
         good = _server()
         self.smtp_ssl.side_effect = [flaky, good]
         self.smtp_plain.return_value = flaky  # attempt 2 (587) also flaky
@@ -98,7 +99,9 @@ class TestSmtpReliability(SmtpTestCase):
 
     def test_authentication_failure_is_not_retried(self) -> None:
         server = _server()
-        server.login.side_effect = smtplib.SMTPAuthenticationError(535, b"bad credentials")
+        server.auth.side_effect = smtplib.SMTPAuthenticationError(
+            535, b"5.7.8 Username and Password not accepted. For more information, go to\n5.7.8 x"
+        )
         self.smtp_ssl.return_value = server
 
         with self.assertRaises(sender.EmailAuthError) as ctx:
@@ -106,7 +109,53 @@ class TestSmtpReliability(SmtpTestCase):
 
         self.assertEqual(self.smtp_ssl.call_count, 1)
         self.smtp_plain.assert_not_called()
-        self.assertNotIn("app-pass", str(ctx.exception))
+        self.assertIn("535 5.7.8 Username and Password not accepted", str(ctx.exception))
+        self.assertIn("apppasswords", str(ctx.exception))
+        self.assertNotIn("abcdefghijklmnop", str(ctx.exception))
+
+    def test_uses_single_auth_plain_mechanism_with_spaces_removed(self) -> None:
+        # smtplib.login() would fall through to AUTH LOGIN after Gmail closes the socket,
+        # masking the real 535 as "Connection unexpectedly closed".
+        server = _server()
+        self.smtp_ssl.return_value = server
+        with patch.object(sender.config, "GMAIL_APP_PASSWORD", "abcd efgh\u00a0ijkl mnop\n"):
+            sender.send_admin_notice("subject", "body")
+        server.login.assert_not_called()
+        server.auth.assert_called_once()
+        self.assertEqual(server.auth.call_args.args[0], "PLAIN")
+        self.assertEqual(server.password, "abcdefghijklmnop")
+
+    def test_broken_channel_is_not_retried_for_followup_notifications(self) -> None:
+        server = _server()
+        server.auth.side_effect = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
+        self.smtp_ssl.return_value = server
+        with self.assertRaises(sender.EmailAuthError):
+            sender.send_admin_notice("report", "body")
+        with self.assertRaises(sender.EmailChannelUnavailableError):
+            sender.send_error_email("failure notice")
+        self.assertEqual(self.smtp_ssl.call_count, 1)
+
+    def test_missing_credentials_fail_before_connecting(self) -> None:
+        with patch.object(sender.config, "GMAIL_APP_PASSWORD", ""):
+            with self.assertRaises(sender.EmailConfigError):
+                sender.send_test_email()
+        with patch.object(sender.config, "GMAIL_USER", "not-an-email"):
+            with self.assertRaises(sender.EmailConfigError):
+                sender.send_test_email()
+        self.smtp_ssl.assert_not_called()
+
+    def test_config_problems_never_echo_secret_values(self) -> None:
+        with patch.object(sender.config, "GMAIL_APP_PASSWORD", "secretvalue123"):
+            errors, warnings = sender.smtp_config_problems()
+        self.assertFalse(errors)
+        self.assertTrue(any("16 letters" in w for w in warnings))
+        self.assertNotIn("secretvalue123", " ".join(errors + warnings))
+
+    def test_email_test_goes_only_to_admin(self) -> None:
+        server = _server()
+        self.smtp_ssl.return_value = server
+        sender.send_test_email()
+        self.assertEqual([c.args[0] for c in server.rcpt.call_args_list], ["admin@example.com"])
 
     def test_disconnect_during_data_is_not_retried(self) -> None:
         server = _server()

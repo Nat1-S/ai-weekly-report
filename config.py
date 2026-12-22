@@ -50,8 +50,20 @@ ANTHROPIC_MODELS_MAX_PAGES = int(os.environ.get("ANTHROPIC_MODELS_MAX_PAGES", "2
 ANTHROPIC_PRICING = _env_pricing("ANTHROPIC_PRICING_JSON")
 MODEL_STATE_PATH = os.environ.get("MODEL_STATE_PATH") or ".state/model_state.json"
 
-# "production" = normal distribution list; "admin_only" = send the report to ADMIN_EMAIL only.
+# Execution mode:
+#   production    - full report to the distribution list (scheduled runs)
+#   admin_only    - full report to ADMIN_EMAIL only
+#   generate_only - full report saved as files/artifact, no email
+#   email_test    - small SMTP test email to ADMIN_EMAIL; no scraping, no Claude
+#   resend_admin  - resend a previously saved report to ADMIN_EMAIL; no scraping, no Claude
 REPORT_DELIVERY = (os.environ.get("REPORT_DELIVERY") or "production").strip().lower()
+RUN_MODES = ("production", "admin_only", "generate_only", "email_test", "resend_admin")
+REPORT_OUTPUT_DIR = os.environ.get("REPORT_OUTPUT_DIR") or "report_output"
+RESEND_REPORT_PATH = os.environ.get("RESEND_REPORT_PATH") or REPORT_OUTPUT_DIR
+DELIVERY_LEDGER_PATH = os.environ.get("DELIVERY_LEDGER_PATH") or ".state/delivery_log.json"
+# Below this many successful sources the report is not generated (degraded coverage).
+MIN_SUCCESSFUL_SOURCES = int(os.environ.get("MIN_SUCCESSFUL_SOURCES", "4"))
+DEGRADED_COVERAGE_PCT = int(os.environ.get("DEGRADED_COVERAGE_PCT", "70"))
 
 # --- SMTP (Gmail) ---
 SMTP_HOST = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
@@ -97,10 +109,16 @@ REDDIT_USER_AGENT = os.environ.get("REDDIT_USER_AGENT", USER_AGENT)
 RSS_FEEDS = {
     "Hugging Face Blog": "https://huggingface.co/blog/feed.xml",
     "TechCrunch AI": "https://techcrunch.com/category/artificial-intelligence/feed/",
-    "VentureBeat AI": "https://venturebeat.com/category/ai/feed/",
     "MIT Tech Review AI": "https://www.technologyreview.com/topic/artificial-intelligence/feed/",
     "OpenAI News": "https://openai.com/blog/rss.xml",
+    "Google DeepMind Blog": "https://deepmind.google/blog/rss.xml",
+    "Google AI Blog": "https://blog.google/innovation-and-ai/technology/ai/rss/",
     "Product Hunt": "https://www.producthunt.com/feed",
+}
+
+# Sources intentionally not attempted (listed in logs / job summary, excluded from coverage).
+DISABLED_SOURCES = {
+    "VentureBeat AI": "Feed behind a bot checkpoint (HTTP 429 'Vercel Security Checkpoint')",
 }
 
 # HTML listing fallback when RSS fails (single page; no per-article fetches)
@@ -116,6 +134,14 @@ ARXIV_CATEGORIES = ("cs.AI", "cs.LG", "cs.CL")
 
 REDDIT_SUBREDDITS = ("MachineLearning", "artificial", "OpenAI")
 REDDIT_BASE = "https://www.reddit.com"
+# Official API (app-only OAuth). Without credentials Reddit is skipped: anonymous feeds return 404/429.
+REDDIT_CLIENT_ID = os.environ.get("REDDIT_CLIENT_ID", "").strip()
+REDDIT_CLIENT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
+REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+REDDIT_OAUTH_BASE = "https://oauth.reddit.com"
+
+# Public Nitter mirrors are offline (HTTP 410/451); opt in only if a working mirror is configured.
+X_SOURCES_ENABLED = _env_bool("X_SOURCES_ENABLED")
 
 TWITTER_PROFILES = {
     "Sam Altman": "sama",

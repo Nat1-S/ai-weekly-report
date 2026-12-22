@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from email import message_from_string
 from email.header import decode_header
 from unittest.mock import MagicMock, patch
 
+import config
 from model_selection import ModelSelection
 from scraper import NewsItem, ScrapeResult, SourceResult
 from summarizer import (
@@ -34,10 +36,23 @@ _MODULE_PATCHES = [
         return_value=ModelSelection(model_id="claude-test-model", reason="test"),
     ),
     patch("main.create_model_client", return_value=None),
+    # Fixtures here build scrapes without per-source records; coverage gating is tested elsewhere.
+    patch.object(config, "MIN_SUCCESSFUL_SOURCES", 0),
+    patch.object(config, "DEGRADED_COVERAGE_PCT", 0),
 ]
+_TMP_DIR: tempfile.TemporaryDirectory | None = None
 
 
 def setUpModule() -> None:
+    global _TMP_DIR
+    _TMP_DIR = tempfile.TemporaryDirectory()
+    _MODULE_PATCHES.extend(
+        [
+            patch.object(config, "REPORT_OUTPUT_DIR", f"{_TMP_DIR.name}/report_output"),
+            patch.object(config, "DELIVERY_LEDGER_PATH", f"{_TMP_DIR.name}/delivery_log.json"),
+            patch.object(config, "MODEL_STATE_PATH", f"{_TMP_DIR.name}/model_state.json"),
+        ]
+    )
     for patcher in _MODULE_PATCHES:
         patcher.start()
 
@@ -45,6 +60,8 @@ def setUpModule() -> None:
 def tearDownModule() -> None:
     for patcher in _MODULE_PATCHES:
         patcher.stop()
+    if _TMP_DIR is not None:
+        _TMP_DIR.cleanup()
 
 
 def _scrape_status() -> ScrapeStatusSummary:

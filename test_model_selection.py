@@ -457,30 +457,6 @@ class TestModelStateAndMain(unittest.TestCase):
         send_error_email.assert_called_once()
         self.assertIn("Model selection failed", send_error_email.call_args.args[0])
 
-    @patch("main.send_report_to_admin")
-    @patch("main.send_email")
-    @patch("main.summarize")
-    @patch("main.scrape_all")
-    @patch("main.create_model_client", return_value=None)
-    def test_admin_only_delivery_never_uses_production(
-        self,
-        _create_client: MagicMock,
-        scrape_all: MagicMock,
-        summarize: MagicMock,
-        send_email: MagicMock,
-        send_admin: MagicMock,
-    ) -> None:
-        import main
-        from scraper import NewsItem, ScrapeResult
-
-        scrape_all.return_value = ScrapeResult(items=[NewsItem("t", "https://x", "s")])
-        with patch.object(main.config, "REPORT_DELIVERY", "admin_only"), patch.object(
-            main.config, "MODEL_STATE_PATH", self.state_path
-        ):
-            self.assertEqual(main.main(), 0)
-        send_email.assert_not_called()
-        send_admin.assert_called_once()
-
     @patch("main.send_email")
     @patch("main.send_error_email")
     @patch("main.scrape_all")

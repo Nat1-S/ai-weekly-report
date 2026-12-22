@@ -69,6 +69,8 @@ class ScrapeResult:
     items: list[NewsItem] = field(default_factory=list)
     sources: list[SourceResult] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
+    # (name, reason) for sources intentionally not attempted; excluded from coverage.
+    skipped: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def sources_scanned(self) -> int:
@@ -148,6 +150,8 @@ def _record_source(
     error: str | None = None,
     stat_key: str | None = None,
 ) -> None:
+    if not succeeded and not error:
+        error = "No items in lookback window"
     result.sources.append(
         SourceResult(
             source_name=source_name,
@@ -454,7 +458,8 @@ def fetch_hacker_news(result: ScrapeResult, seen: set[str], since: datetime) -> 
 
 def fetch_arxiv(result: ScrapeResult, seen: set[str], since: datetime) -> None:
     name = "ArXiv"
-    cat_query = "+OR+".join(f"cat:{c}" for c in config.ARXIV_CATEGORIES)
+    # Plain spaces: requests encodes them as "+"; a literal "+" becomes %2B and matches nothing.
+    cat_query = " OR ".join(f"cat:{c}" for c in config.ARXIV_CATEGORIES)
     params = {
         "search_query": cat_query,
         "sortBy": "submittedDate",
@@ -513,29 +518,84 @@ def fetch_arxiv(result: ScrapeResult, seen: set[str], since: datetime) -> None:
     _record_source(result, name, "API", False, 0, str(last_exc))
 
 
-def fetch_reddit(result: ScrapeResult, seen: set[str], since: datetime) -> None:
-    client = get_http_client()
+def _reddit_token() -> str:
+    """App-only OAuth token (official Reddit API); unauthenticated feeds are blocked (404/429)."""
+    resp = requests.post(
+        config.REDDIT_TOKEN_URL,
+        auth=(config.REDDIT_CLIENT_ID, config.REDDIT_CLIENT_SECRET),
+        data={"grant_type": "client_credentials"},
+        headers={"User-Agent": config.REDDIT_USER_AGENT},
+        timeout=config.REQUEST_TIMEOUT,
+    )
+    resp.raise_for_status()
+    token = resp.json().get("access_token")
+    if not token:
+        raise requests.HTTPError("Reddit OAuth returned no access_token")
+    return token
 
+
+def _reddit_items(listing: dict[str, Any], name: str, since: datetime) -> list[NewsItem]:
+    items: list[NewsItem] = []
+    for child in listing.get("data", {}).get("children", []):
+        post = child.get("data", {})
+        created = post.get("created_utc")
+        published = datetime.fromtimestamp(created, tz=timezone.utc) if created else None
+        if not _within_lookback(published, since) or post.get("stickied"):
+            continue
+        title = (post.get("title") or "").strip()
+        if not title:
+            continue
+        link = post.get("url_overridden_by_dest") or f"{config.REDDIT_BASE}{post.get('permalink', '')}"
+        items.append(
+            NewsItem(
+                title=title,
+                url=link,
+                source=name,
+                published=published.isoformat() if published else None,
+                summary=_cut(post.get("selftext") or None),
+                category=_guess_category(title, post.get("selftext") or ""),
+                score=post.get("score"),
+            )
+        )
+    return items
+
+
+def fetch_reddit(result: ScrapeResult, seen: set[str], since: datetime) -> None:
+    if not (config.REDDIT_CLIENT_ID and config.REDDIT_CLIENT_SECRET):
+        for sub in config.REDDIT_SUBREDDITS:
+            result.skipped.append(
+                (f"Reddit {sub}", "REDDIT_CLIENT_ID/REDDIT_CLIENT_SECRET not configured")
+            )
+        return
+
+    token: str | None = None
+    token_error: str | None = None
+    try:
+        token = _reddit_token()
+    except Exception as exc:  # noqa: BLE001
+        token_error = f"Reddit OAuth failed: {exc}"
+
+    client = get_http_client()
     for sub in config.REDDIT_SUBREDDITS:
         name = f"Reddit r/{sub}"
-        url = f"{config.REDDIT_BASE}/r/{sub}/top/.rss"
         batch: list[NewsItem] = []
-        error: str | None = None
-        try:
-            resp = client.fetch(
-                url,
-                name,
-                timeout=config.REQUEST_TIMEOUT,
-                params={"t": "week", "limit": 15},
-                extra_headers={"User-Agent": config.REDDIT_USER_AGENT},
-            )
-            if resp.status_code == 403:
-                raise requests.HTTPError("Blocked by Reddit (403)")
-            resp.raise_for_status()
-            entries = _entries_from_feed(resp.content)
-            batch = _items_from_feed_entries(entries, name, since)
-        except Exception as exc:  # noqa: BLE001
-            error = str(exc)
+        error: str | None = token_error
+        if token:
+            try:
+                resp = client.fetch(
+                    f"{config.REDDIT_OAUTH_BASE}/r/{sub}/top",
+                    name,
+                    timeout=config.REQUEST_TIMEOUT,
+                    params={"t": "week", "limit": 15, "raw_json": 1},
+                    extra_headers={
+                        "User-Agent": config.REDDIT_USER_AGENT,
+                        "Authorization": f"Bearer {token}",
+                    },
+                )
+                resp.raise_for_status()
+                batch = _reddit_items(resp.json(), name, since)
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
 
         added = _add_items(result, batch, seen)
         _record_source(
@@ -550,6 +610,12 @@ def fetch_reddit(result: ScrapeResult, seen: set[str], since: datetime) -> None:
 
 
 def fetch_twitter_profiles(result: ScrapeResult, seen: set[str], since: datetime) -> None:
+    if not config.X_SOURCES_ENABLED:
+        for display_name in config.TWITTER_PROFILES:
+            result.skipped.append(
+                (display_name, "X via Nitter disabled (public mirrors offline; X API is paid)")
+            )
+        return
     for display_name, username in config.TWITTER_PROFILES.items():
         name = f"X: {display_name}"
         batch: list[NewsItem] = []
@@ -644,6 +710,8 @@ def scrape_all() -> ScrapeResult:
     )
     for label, fn in collectors:
         _safe_fetch(label, fn, result, seen, since)
+    for name, reason in config.DISABLED_SOURCES.items():
+        result.skipped.append((name, reason))
 
     if len(result.items) > config.MAX_TOTAL_ITEMS:
         result.items.sort(key=lambda i: i.published or "", reverse=True)

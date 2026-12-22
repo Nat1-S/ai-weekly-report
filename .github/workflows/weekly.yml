@@ -3,31 +3,50 @@ name: AI Weekly Report
 on:
   workflow_dispatch:
     inputs:
-      delivery:
-        description: "Where to send the report (admin_only = ADMIN_EMAIL only, for testing)"
+      mode:
+        description: "admin_only = full report to ADMIN_EMAIL | production = distribution list | generate_only = artifact only | email_test = SMTP check only | resend_admin = resend a saved report to ADMIN_EMAIL"
         type: choice
         options:
           - admin_only
+          - generate_only
+          - email_test
+          - resend_admin
           - production
         default: admin_only
+      source_run_id:
+        description: "resend_admin only: run ID whose report artifact to resend (empty = latest saved report)"
+        type: string
+        required: false
+        default: ""
   schedule:
     # Thursday 05:00 UTC (~08:00 Asia/Jerusalem in summer)
     - cron: '0 5 * * 4'
 
+# One run at a time, so the delivery ledger cannot race and send twice.
+concurrency:
+  group: ai-weekly-report
+  cancel-in-progress: false
+
 jobs:
   generate-and-send:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
-      # Needed only to persist the last successful model on the `model-state` branch.
+      # Persist model state / delivery ledger on the `model-state` branch.
       contents: write
+      # Download a previous run's report artifact for resend_admin.
+      actions: read
+    env:
+      # Scheduled runs always use production; manual runs default to admin_only.
+      REPORT_DELIVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'production' }}
+      REPORT_OUTPUT_DIR: report_output
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -36,15 +55,35 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore model state
+      - name: Restore state
         run: |
           mkdir -p .state
           if git fetch --quiet --depth=1 origin model-state 2>/dev/null; then
-            git show FETCH_HEAD:model_state.json > .state/model_state.json || rm -f .state/model_state.json
-            echo "Restored model state from model-state branch"
+            for f in model_state.json delivery_log.json; do
+              git show "FETCH_HEAD:$f" > ".state/$f" 2>/dev/null || rm -f ".state/$f"
+            done
+            echo "Restored state from model-state branch: $(ls .state)"
           else
-            echo "No previous model state (first run)"
+            echo "No previous state (first run)"
           fi
+
+      - name: Download saved report (resend_admin)
+        if: env.REPORT_DELIVERY == 'resend_admin'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh api "repos/$REPO/actions/artifacts?name=weekly-report&per_page=20" \
+              --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')
+          fi
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No unexpired weekly-report artifact found to resend"
+            exit 1
+          fi
+          gh run download "$RUN_ID" -R "$REPO" -n weekly-report -D "$REPORT_OUTPUT_DIR"
+          echo "Downloaded report artifact from run $RUN_ID"
 
       - name: Run weekly report
         env:
@@ -53,33 +92,59 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
           ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          # Optional: official Reddit API (Reddit is skipped when unset).
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
           # Optional repository variables; empty = automatic model selection.
           ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
           ANTHROPIC_MODEL_STRICT: ${{ vars.ANTHROPIC_MODEL_STRICT }}
           ANTHROPIC_ALLOWED_LINES: ${{ vars.ANTHROPIC_ALLOWED_LINES }}
           ANTHROPIC_PRICING_JSON: ${{ vars.ANTHROPIC_PRICING_JSON }}
+          X_SOURCES_ENABLED: ${{ vars.X_SOURCES_ENABLED }}
           MODEL_STATE_PATH: .state/model_state.json
-          REPORT_DELIVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.delivery || 'production' }}
+          DELIVERY_LEDGER_PATH: .state/delivery_log.json
         run: python main.py
 
-      - name: Persist model state
+      - name: Upload report artifact
+        id: upload
+        if: always() && env.REPORT_DELIVERY != 'resend_admin' && hashFiles('report_output/report.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-report
+          path: report_output/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Report artifact status
+        if: always() && env.REPORT_DELIVERY != 'email_test' && env.REPORT_DELIVERY != 'resend_admin'
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          if [ -n "$ARTIFACT_URL" ]; then
+            echo "**Report artifact:** [weekly-report]($ARTIFACT_URL) (30-day retention; view report.html)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Report artifact:** none (no validated report was produced)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Persist state
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          if [ ! -f .state/model_state.json ]; then
-            echo "No model state to persist"
+          files=$(ls .state/model_state.json .state/delivery_log.json 2>/dev/null || true)
+          if [ -z "$files" ]; then
+            echo "No state to persist"
             exit 0
           fi
           tmp="$RUNNER_TEMP/model-state"
           rm -rf "$tmp" && mkdir -p "$tmp"
-          cp .state/model_state.json "$tmp/"
+          cp $files "$tmp/"
           cd "$tmp"
           git init -q -b model-state
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git add model_state.json
-          git commit -q -m "Update last successful model state"
+          git add .
+          git commit -q -m "Update pipeline state"
           git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" model-state
-          echo "Model state persisted to model-state branch"
+          echo "State persisted to model-state branch"

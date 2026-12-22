@@ -9,3 +9,4 @@ report_*.html
 raw_items.json
 .cache/
 .state/
+report_output/
