@@ -2,6 +2,14 @@ name: AI Weekly Report
 
 on:
   workflow_dispatch:
+    inputs:
+      delivery:
+        description: "Where to send the report (admin_only = ADMIN_EMAIL only, for testing)"
+        type: choice
+        options:
+          - admin_only
+          - production
+        default: admin_only
   schedule:
     # Thursday 05:00 UTC (~08:00 Asia/Jerusalem in summer)
     - cron: '0 5 * * 4'
@@ -10,6 +18,9 @@ jobs:
   generate-and-send:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      # Needed only to persist the last successful model on the `model-state` branch.
+      contents: write
 
     steps:
       - name: Checkout
@@ -25,6 +36,16 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore model state
+        run: |
+          mkdir -p .state
+          if git fetch --quiet --depth=1 origin model-state 2>/dev/null; then
+            git show FETCH_HEAD:model_state.json > .state/model_state.json || rm -f .state/model_state.json
+            echo "Restored model state from model-state branch"
+          else
+            echo "No previous model state (first run)"
+          fi
+
       - name: Run weekly report
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -32,4 +53,33 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
           ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          # Optional repository variables; empty = automatic model selection.
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+          ANTHROPIC_MODEL_STRICT: ${{ vars.ANTHROPIC_MODEL_STRICT }}
+          ANTHROPIC_ALLOWED_LINES: ${{ vars.ANTHROPIC_ALLOWED_LINES }}
+          ANTHROPIC_PRICING_JSON: ${{ vars.ANTHROPIC_PRICING_JSON }}
+          MODEL_STATE_PATH: .state/model_state.json
+          REPORT_DELIVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.delivery || 'production' }}
         run: python main.py
+
+      - name: Persist model state
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ ! -f .state/model_state.json ]; then
+            echo "No model state to persist"
+            exit 0
+          fi
+          tmp="$RUNNER_TEMP/model-state"
+          rm -rf "$tmp" && mkdir -p "$tmp"
+          cp .state/model_state.json "$tmp/"
+          cd "$tmp"
+          git init -q -b model-state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add model_state.json
+          git commit -q -m "Update last successful model state"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" model-state
+          echo "Model state persisted to model-state branch"

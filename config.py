@@ -1,12 +1,63 @@
 """Configuration loaded from environment variables (GitHub Secrets)."""
 
+import json
 import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _env_pricing(name: str) -> dict:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 # --- API keys & delivery ---
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-4-5"
+# Empty = automatic selection of the newest compatible model (recommended).
+ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "").strip()
+# When true, never fall back from ANTHROPIC_MODEL to another model.
+ANTHROPIC_MODEL_STRICT = _env_bool("ANTHROPIC_MODEL_STRICT")
+# Approved model lines in preference order. Haiku/Opus only if explicitly listed.
+ANTHROPIC_ALLOWED_LINES = [
+    line.strip().lower()
+    for line in (os.environ.get("ANTHROPIC_ALLOWED_LINES") or "sonnet").split(",")
+    if line.strip()
+]
+ANTHROPIC_ALLOW_DEPRECATED = _env_bool("ANTHROPIC_ALLOW_DEPRECATED", default=True)
+MODEL_MIN_OUTPUT_TOKENS = int(os.environ.get("MODEL_MIN_OUTPUT_TOKENS", "8192"))
+MODEL_MIN_CONTEXT_TOKENS = int(os.environ.get("MODEL_MIN_CONTEXT_TOKENS", "100000"))
+# Output budget when a model requires tool_choice=auto (adaptive thinking shares it).
+AUTO_TOOL_CHOICE_MAX_TOKENS = int(os.environ.get("AUTO_TOOL_CHOICE_MAX_TOKENS", "16000"))
+MAX_MODEL_FALLBACKS = int(os.environ.get("MAX_MODEL_FALLBACKS", "3"))
+ANTHROPIC_TRANSIENT_RETRIES = int(os.environ.get("ANTHROPIC_TRANSIENT_RETRIES", "3"))
+ANTHROPIC_RETRY_BASE_SECONDS = float(os.environ.get("ANTHROPIC_RETRY_BASE_SECONDS", "2"))
+ANTHROPIC_RETRY_MAX_SECONDS = float(os.environ.get("ANTHROPIC_RETRY_MAX_SECONDS", "60"))
+ANTHROPIC_MODELS_MAX_PAGES = int(os.environ.get("ANTHROPIC_MODELS_MAX_PAGES", "20"))
+# Optional: {"model-id": {"input": <USD per MTok>, "output": <USD per MTok>}}
+ANTHROPIC_PRICING = _env_pricing("ANTHROPIC_PRICING_JSON")
+MODEL_STATE_PATH = os.environ.get("MODEL_STATE_PATH") or ".state/model_state.json"
+
+# "production" = normal distribution list; "admin_only" = send the report to ADMIN_EMAIL only.
+REPORT_DELIVERY = (os.environ.get("REPORT_DELIVERY") or "production").strip().lower()
+
+# --- SMTP (Gmail) ---
+SMTP_HOST = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
+SMTP_TIMEOUT = int(os.environ.get("SMTP_TIMEOUT", "60"))
+SMTP_MAX_ATTEMPTS = int(os.environ.get("SMTP_MAX_ATTEMPTS", "3"))
+SMTP_RETRY_BASE_SECONDS = float(os.environ.get("SMTP_RETRY_BASE_SECONDS", "5"))
 
 GMAIL_USER = os.environ.get("GMAIL_USER", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")

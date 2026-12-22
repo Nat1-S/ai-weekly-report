@@ -8,3 +8,4 @@ venv/
 report_*.html
 raw_items.json
 .cache/
+.state/

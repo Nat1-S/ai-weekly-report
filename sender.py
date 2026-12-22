@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import html
+import logging
+import random
 import re
 import smtplib
+import ssl
+import time
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import make_msgid
 
 import config
 from summarizer import (
@@ -17,7 +22,147 @@ from summarizer import (
     ResearchItem,
     TechnicalCorner,
     sanitize_plain_text,
+    validate_report,
 )
+
+log = logging.getLogger(__name__)
+
+
+class EmailAuthError(RuntimeError):
+    """Gmail rejected the credentials; retrying cannot help."""
+
+
+class EmailDeliveryError(RuntimeError):
+    """Email could not be delivered."""
+
+
+class EmailDeliveryUnknownError(EmailDeliveryError):
+    """Connection dropped mid-DATA; message may or may not have been accepted."""
+
+
+# (label, port, implicit TLS). Port 587 + STARTTLS is the fallback when 465 drops.
+_SMTP_MODES = (("ssl", 465, True), ("starttls", 587, False))
+_DELIVERED_MESSAGE_IDS: set[str] = set()
+_sleep = time.sleep
+
+
+def _open_smtp(port: int, implicit_tls: bool) -> smtplib.SMTP:
+    context = ssl.create_default_context()
+    if implicit_tls:
+        return smtplib.SMTP_SSL(
+            config.SMTP_HOST, port, timeout=config.SMTP_TIMEOUT, context=context
+        )
+    server = smtplib.SMTP(config.SMTP_HOST, port, timeout=config.SMTP_TIMEOUT)
+    server.ehlo()
+    server.starttls(context=context)
+    server.ehlo()
+    return server
+
+
+def _close_smtp(server: smtplib.SMTP | None) -> None:
+    if server is None:
+        return
+    try:
+        server.quit()
+    except Exception:
+        try:
+            server.close()
+        except Exception:
+            pass
+
+
+def _new_message(subject: str, to_header: str) -> MIMEMultipart:
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = config.GMAIL_USER
+    msg["To"] = to_header
+    msg["Message-ID"] = make_msgid(domain="ai-weekly-report")
+    return msg
+
+
+def _deliver(msg: MIMEMultipart, recipients: list[str]) -> None:
+    """Send once, retrying only when the message provably was not accepted."""
+    message_id = msg["Message-ID"]
+    if message_id in _DELIVERED_MESSAGE_IDS:
+        log.warning("Email %s already delivered in this run; skipping duplicate send", message_id)
+        return
+
+    payload = msg.as_string()
+    last_exc: BaseException | None = None
+    for attempt in range(1, config.SMTP_MAX_ATTEMPTS + 1):
+        label, port, implicit_tls = _SMTP_MODES[(attempt - 1) % len(_SMTP_MODES)]
+        phase = "connect"
+        server: smtplib.SMTP | None = None
+        try:
+            server = _open_smtp(port, implicit_tls)
+            phase = "login"
+            server.login(config.GMAIL_USER, config.GMAIL_APP_PASSWORD)
+            phase = "envelope"
+            code, resp = server.mail(config.GMAIL_USER)
+            if code != 250:
+                raise smtplib.SMTPSenderRefused(code, resp, config.GMAIL_USER)
+            accepted = []
+            for rcpt in recipients:
+                code, resp = server.rcpt(rcpt)
+                if code in (250, 251):
+                    accepted.append(rcpt)
+                else:
+                    log.error("SMTP recipient refused (%s): %s", code, rcpt)
+            if not accepted:
+                raise smtplib.SMTPRecipientsRefused({r: (0, b"refused") for r in recipients})
+            phase = "data"
+            code, resp = server.data(payload)
+            if code != 250:
+                raise smtplib.SMTPDataError(code, resp)
+            _DELIVERED_MESSAGE_IDS.add(message_id)
+            log.info(
+                "Email delivered via %s:%d (%s, attempt %d) to %d recipient(s)",
+                config.SMTP_HOST,
+                port,
+                label,
+                attempt,
+                len(accepted),
+            )
+            return
+        except smtplib.SMTPAuthenticationError as exc:
+            raise EmailAuthError(
+                f"Gmail SMTP authentication failed ({exc.smtp_code}). "
+                "Check GMAIL_USER and GMAIL_APP_PASSWORD (Google App Password)."
+            ) from exc
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused) as exc:
+            raise EmailDeliveryError(f"SMTP refused sender/recipients: {exc}") from exc
+        except smtplib.SMTPResponseException as exc:
+            # Server answered with an error code: the message was not accepted.
+            if not 400 <= exc.smtp_code < 500:
+                raise EmailDeliveryError(f"SMTP permanent error {exc.smtp_code}: {exc}") from exc
+            last_exc = exc
+        except (smtplib.SMTPException, OSError) as exc:
+            if phase == "data":
+                raise EmailDeliveryUnknownError(
+                    "SMTP connection lost during DATA; not retrying to avoid a duplicate email"
+                ) from exc
+            last_exc = exc
+        finally:
+            _close_smtp(server)
+
+        log.warning(
+            "SMTP %s failure via %s:%d (attempt %d/%d, phase=%s): %s: %s",
+            "transient",
+            config.SMTP_HOST,
+            port,
+            attempt,
+            config.SMTP_MAX_ATTEMPTS,
+            phase,
+            type(last_exc).__name__,
+            last_exc,
+        )
+        if attempt < config.SMTP_MAX_ATTEMPTS:
+            _sleep(config.SMTP_RETRY_BASE_SECONDS * (2 ** (attempt - 1)) + random.uniform(0, 1))
+
+    raise EmailDeliveryError(
+        f"SMTP delivery failed after {config.SMTP_MAX_ATTEMPTS} attempts: "
+        f"{type(last_exc).__name__}: {last_exc}"
+    ) from last_exc
 
 LTR_SPAN_OPEN = '<span dir="ltr" style="unicode-bidi:isolate;display:inline-block;text-align:left;">'
 LTR_SPAN_CLOSE = "</span>"
@@ -502,37 +647,60 @@ def send_error_email(
 
     plain_body = "\n".join(lines)
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = config.GMAIL_USER
-    msg["To"] = recipients[0]
+    msg = _new_message(subject, recipients[0])
     msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+    _deliver(msg, recipients)
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
-        server.login(config.GMAIL_USER, config.GMAIL_APP_PASSWORD)
-        server.sendmail(config.GMAIL_USER, recipients, msg.as_string())
+
+def _require_smtp_credentials() -> None:
+    if not config.GMAIL_USER or not config.GMAIL_APP_PASSWORD:
+        raise ValueError("GMAIL_USER and GMAIL_APP_PASSWORD must be set")
+
+
+def _report_message(report: ReportContent, subject: str, to_header: str) -> MIMEMultipart:
+    invalid = validate_report(report)
+    if invalid:
+        raise EmailDeliveryError(
+            f"Refusing to email an invalid report (invalid sections: {', '.join(invalid)})"
+        )
+    html_body = build_html_email(report)
+    _validate_report_html(html_body, _labels())
+    plain_body = build_plain_text_email(report)
+    msg = _new_message(subject, to_header)
+    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
+    return msg
 
 
 def send_email(report: ReportContent) -> None:
-    if not config.GMAIL_USER or not config.GMAIL_APP_PASSWORD:
-        raise ValueError("GMAIL_USER and GMAIL_APP_PASSWORD must be set")
+    _require_smtp_credentials()
 
     recipients = _email_recipients()
     if not recipients:
         raise ValueError("EMAIL_RECIPIENT must be set")
 
-    html_body = build_html_email(report)
-    _validate_report_html(html_body, _labels())
-    plain_body = build_plain_text_email(report)
     subject = f"{config.EMAIL_SUBJECT_PREFIX} — {report.period_display}"
+    msg = _report_message(report, subject, ", ".join(recipients))
+    _deliver(msg, recipients)
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = config.GMAIL_USER
-    msg["To"] = ", ".join(recipients)
-    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
-        server.login(config.GMAIL_USER, config.GMAIL_APP_PASSWORD)
-        server.sendmail(config.GMAIL_USER, recipients, msg.as_string())
+def send_report_to_admin(report: ReportContent) -> None:
+    """Test delivery: the full report, to ADMIN_EMAIL only (never the distribution list)."""
+    _require_smtp_credentials()
+    if not config.ADMIN_EMAIL:
+        raise ValueError("ADMIN_EMAIL must be set for admin_only delivery")
+
+    subject = f"[TEST - admin only] {config.EMAIL_SUBJECT_PREFIX} — {report.period_display}"
+    msg = _report_message(report, subject, config.ADMIN_EMAIL)
+    _deliver(msg, [config.ADMIN_EMAIL])
+
+
+def send_admin_notice(subject: str, body: str) -> None:
+    """Plain-text operational notice to ADMIN_EMAIL only."""
+    _require_smtp_credentials()
+    recipients = _error_recipients()
+    if not recipients:
+        raise ValueError("No admin recipient configured")
+    msg = _new_message(subject, recipients[0])
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+    _deliver(msg, recipients)

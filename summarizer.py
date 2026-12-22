@@ -13,6 +13,7 @@ from typing import Any
 from anthropic import Anthropic
 
 import config
+from model_selection import ModelClient, load_model_state, select_model
 from scraper import ScrapeResult
 
 log = logging.getLogger(__name__)
@@ -1338,7 +1339,7 @@ def _report_with_validation_recovery(
         log.error("Validation recovery failed: API error")
         raise ReportGenerationError(
             f"Report validation failed (initial invalid: {', '.join(initial_invalid)}); "
-            f"validation recovery API call failed (model={model}): {exc}",
+            f"validation recovery API call failed (model={getattr(client, 'current_model', model)}): {exc}",
             stop_reason=stop_reason,
             invalid_sections=initial_invalid,
             scraped_items=len(scrape.items),
@@ -1373,12 +1374,19 @@ def _report_with_validation_recovery(
     return report
 
 
-def summarize(scrape: ScrapeResult) -> ReportContent:
+def create_model_client(state: dict[str, Any] | None = None) -> ModelClient:
+    """Resolve the Claude model for this run and return the shared API client."""
     if not config.ANTHROPIC_API_KEY:
         raise ValueError("ANTHROPIC_API_KEY is not set")
+    # Retries are handled (bounded) by ModelClient, not by the SDK.
+    raw_client = Anthropic(api_key=config.ANTHROPIC_API_KEY, max_retries=0)
+    selection = select_model(raw_client, state)
+    return ModelClient(raw_client, selection, state=state)
 
-    client = Anthropic(api_key=config.ANTHROPIC_API_KEY)
-    model = config.ANTHROPIC_MODEL
+
+def summarize(scrape: ScrapeResult, model_client: ModelClient | None = None) -> ReportContent:
+    client = model_client or create_model_client(load_model_state(config.MODEL_STATE_PATH))
+    model = client.current_model
     print(f"Using Anthropic model: {model}")
 
     prompt_items = _prepare_prompt_items(scrape.items)
@@ -1399,7 +1407,7 @@ def summarize(scrape: ScrapeResult) -> ReportContent:
         message = _create_report_message(client, model, prompt_items, len(scrape.items))
     except Exception as exc:
         raise ReportGenerationError(
-            f"Claude API call failed (model={model}): {exc}",
+            f"Claude API call failed (model={getattr(client, 'current_model', model)}): {exc}",
             scraped_items=len(scrape.items),
             sources_succeeded=scrape.sources_succeeded,
             sources_failed=scrape.sources_failed,
@@ -1474,7 +1482,7 @@ def summarize(scrape: ScrapeResult) -> ReportContent:
     except Exception as exc:
         diagnostics.recovery_succeeded = False
         raise ReportGenerationError(
-            f"Claude recovery API call failed (model={model}): {exc}",
+            f"Claude recovery API call failed (model={getattr(client, 'current_model', model)}): {exc}",
             stop_reason="refusal",
             stop_details=diagnostics.stop_details,
             scraped_items=len(scrape.items),

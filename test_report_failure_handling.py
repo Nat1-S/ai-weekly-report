@@ -7,6 +7,7 @@ from email import message_from_string
 from email.header import decode_header
 from unittest.mock import MagicMock, patch
 
+from model_selection import ModelSelection
 from scraper import NewsItem, ScrapeResult, SourceResult
 from summarizer import (
     REPORT_TOOL_NAME,
@@ -24,6 +25,26 @@ from summarizer import (
     summarize,
     validate_report,
 )
+
+
+_MODULE_PATCHES = [
+    # These tests exercise report generation, not model discovery (see test_model_selection.py).
+    patch(
+        "summarizer.select_model",
+        return_value=ModelSelection(model_id="claude-test-model", reason="test"),
+    ),
+    patch("main.create_model_client", return_value=None),
+]
+
+
+def setUpModule() -> None:
+    for patcher in _MODULE_PATCHES:
+        patcher.start()
+
+
+def tearDownModule() -> None:
+    for patcher in _MODULE_PATCHES:
+        patcher.stop()
 
 
 def _scrape_status() -> ScrapeStatusSummary:
@@ -647,8 +668,10 @@ class TestErrorEmailSubject(unittest.TestCase):
     def test_admin_subject_and_body(self, smtp_cls: MagicMock) -> None:
         from sender import send_error_email
 
-        server = MagicMock()
-        smtp_cls.return_value.__enter__.return_value = server
+        server = smtp_cls.return_value
+        server.mail.return_value = (250, b"ok")
+        server.rcpt.return_value = (250, b"ok")
+        server.data.return_value = (250, b"ok")
 
         send_error_email(
             "Claude refused report generation",
@@ -667,7 +690,7 @@ class TestErrorEmailSubject(unittest.TestCase):
             initial_item_count=83,
         )
 
-        sent = server.sendmail.call_args.args[2]
+        sent = server.data.call_args.args[0]
         msg = message_from_string(sent)
         subject = "".join(
             part.decode(charset or "utf-8") if isinstance(part, bytes) else part
@@ -679,7 +702,7 @@ class TestErrorEmailSubject(unittest.TestCase):
         self.assertIn("Isolation attempted: yes", body)
         self.assertIn("Problematic items identified: ITEM_037", body)
         self.assertIn("Recovery succeeded: no", body)
-        self.assertIn("admin@example.com", server.sendmail.call_args.args[1])
+        server.rcpt.assert_called_once_with("admin@example.com")
 
 
 if __name__ == "__main__":
