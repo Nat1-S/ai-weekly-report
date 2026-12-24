@@ -1,0 +1,8 @@
+{
+  "forced_tool_choice_unsupported": [
+    "claude-sonnet-5-6"
+  ],
+  "last_model": "claude-sonnet-5-6",
+  "selection_reason": "automatic: newest active sonnet model by release date (2026-12-21)",
+  "updated_at": "2026-12-24T12:01:43+00:00"
+}
